@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swiftcap-standalone"
+version = "0.1.0"
+description = "UV-space multi-view face reconstruction"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+
+[tool.setuptools]
+packages = ["SwiftCap", "SwiftCap.network", "SwiftCap.training"]
+package-dir = { "" = "src" }
+
+[tool.setuptools.package-data]
+SwiftCap = ["assets/registration/*.npy"]

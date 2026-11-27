@@ -1,0 +1,5 @@
+/ThirdParty/*
+/data/
+/results/
+__pycache__/
+*.egg-info/
