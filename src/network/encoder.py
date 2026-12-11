@@ -88,7 +88,7 @@ class UNet(nn.Module):
         return features
 
 
-class PhotoKeyEncoder(nn.Module):
+class PhotoEncoder(nn.Module):
     def __init__(self, key_dimension=32, value_dimension=32):
         super().__init__()
         self.encoder = UNet(
@@ -101,15 +101,20 @@ class PhotoKeyEncoder(nn.Module):
             self.encoder.feature_channels, value_dimension, kernel_size=1
         )
 
+        nn.init.zeros_(self.key_projection.weight)
+        nn.init.zeros_(self.key_projection.bias)
+
     def forward(self, input_rgb, input_xyz, input_cameraRay, input_parse, input_mask):
         inputs = torch.cat((input_rgb, input_xyz, input_cameraRay, input_parse), dim=1)
         if self.training:
             features = checkpoint(self.encoder, inputs, use_reentrant=False)
         else:
             features = self.encoder(inputs)
-        keys = self.key_projection(features).float()
-        values = self.value_projection(features).float()
-        return keys.mul_(input_mask), values.mul_(input_mask)
+        with torch.autocast(features.device.type, enabled=False):
+            features = features.float()
+            keys = self.key_projection(features)
+            values = self.value_projection(features)
+        return keys * input_mask, values * input_mask
 
 
 class UVQueryEncoder(nn.Module):
@@ -120,9 +125,10 @@ class UVQueryEncoder(nn.Module):
         template_parse = torch.from_numpy(np.load(ASSETS / "template_parse.npy"))
         query_valid = torch.from_numpy(np.load(ASSETS / "uv_valid_512.npy"))
 
-        part_channel = template_parse.float() / 9
-        positions = torch.cat((uv, xyz, part_channel[None]), dim=0)
-        self.register_buffer("positions", positions[None], persistent=False)
+        self.register_buffer("uv", uv[None], persistent=False)
+        self.register_buffer("template_xyz", xyz[None], persistent=False)
+        self.register_buffer("parts", template_parse[None, None].float() / 9, persistent=False)
+
         self.register_buffer("uv_valid", template_parse != 0, persistent=False)
         self.register_buffer("query_valid", query_valid, persistent=False)
 
@@ -132,6 +138,7 @@ class UVQueryEncoder(nn.Module):
         )
 
     def forward(self):
-        features = self.encoder(self.positions)
+        inputs = torch.cat((self.uv, self.template_xyz, self.parts), dim=1)
+        features = self.encoder(inputs)
         query = self.query_projection(features).float()
         return query, self.uv_valid

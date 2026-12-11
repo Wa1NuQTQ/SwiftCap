@@ -8,17 +8,28 @@ from .renderer import DiffuseRenderer
 
 
 class GeometryLosses:
-    def __init__(self, weights):
+    def __init__(self, weights, faces, atlas_valid):
         self.weights = weights
+        self.atlas_valid = atlas_valid
 
-    def __call__(self, xyz, target_xyz, atlas_valid, vertices, target_vertices):
-        xyz_loss = self.xyz_loss(xyz, target_xyz, atlas_valid)
+        edges = torch.cat((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges = torch.cat((edges, edges.flip(1))).unique(dim=0)
+        self.centers, self.neighbors = edges.long().T
+        self.degree = self.centers.bincount()[:, None]
+
+    def __call__(self, xyz, vertices, sample):
+        target_vertices = sample["target_vertices"]
+        xyz_loss = self.xyz_loss(xyz, sample["target_xyz"])
         vertex_loss = self.vertex_loss(vertices, target_vertices)
-        return self.weights["xyz"] * xyz_loss + self.weights["vertex"] * vertex_loss
+        laplacian_loss = self.laplacian_loss(vertices, target_vertices)
+        return (
+            self.weights["xyz"] * xyz_loss
+            + self.weights["vertex"] * vertex_loss
+            + self.weights["laplacian"] * laplacian_loss
+        )
 
-    @staticmethod
-    def xyz_loss(xyz, target_xyz, atlas_valid):
-        difference = xyz[:, atlas_valid] - target_xyz[:, atlas_valid]
+    def xyz_loss(self, xyz, target_xyz):
+        difference = xyz[:, self.atlas_valid] - target_xyz[:, self.atlas_valid]
         return difference.square().sum(dim=0).mean()
 
     @staticmethod
@@ -26,15 +37,33 @@ class GeometryLosses:
         difference = vertices - target_vertices
         return difference.square().sum(dim=1).mean()
 
+    def laplacian_loss(self, vertices, target_vertices):
+        error = vertices - target_vertices
+        neighbor_sum = torch.zeros_like(error)
+        neighbor_sum.index_add_(0, self.centers, error[self.neighbors])
+        laplacian = error - neighbor_sum / self.degree
+        return laplacian.abs().sum(dim=1).mean()
+
 
 class PhotoLoss:
-    def __init__(self, device, weights):
+    def __init__(self, device, weights, renderer):
         self.weights = weights
+        self.renderer = renderer
         self.perceptual = lpips.LPIPS(net="vgg", verbose=False).to(device)
         self.perceptual.eval().requires_grad_(False)
 
-    def __call__(self, rendered, mesh_visible, sample):
-        valid = mesh_visible & sample["input_mask"]
+    def __call__(self, vertices, diffuse, sample):
+        cameras = (
+            sample["flame_to_world_mm"],
+            sample["crop_intrinsics"],
+            sample["world_to_camera_mm"],
+        )
+        gt_mesh_visible = self.renderer.visibility(sample["target_vertices"], *cameras)
+        valid = gt_mesh_visible & sample["input_mask"]
+
+        gradient_scale = self.weights["photo_vertex_gradient"]
+        render_vertices = torch.lerp(vertices.detach(), vertices, gradient_scale)
+        rendered = self.renderer(render_vertices, diffuse, *cameras)
         rendered = rendered.masked_fill(~valid, 0)
         photo = sample["input_rgb"].masked_fill(~valid, 0)
         pixels_per_view = valid.sum(dim=(1, 2, 3))
@@ -59,22 +88,14 @@ class PhotoLoss:
 
 class TrainingLosses:
     def __init__(self, weights, device):
-        self.geometryLoss = GeometryLosses(weights)
         self.atlas_valid = torch.from_numpy(np.load(ASSETS / "uv_valid_1024.npy")).to(device)
         self.renderer = DiffuseRenderer(device, self.atlas_valid)
-        self.photoLoss = PhotoLoss(device, weights)
+        self.geometry_loss = GeometryLosses(weights, self.renderer.faces, self.atlas_valid)
+        self.photo_loss = PhotoLoss(device, weights, self.renderer)
 
     def __call__(self, prediction, sample):
         xyz, vertices, diffuse = prediction
         vertices = vertices.squeeze(0)
-        geometry_loss = self.geometryLoss(
-            xyz.squeeze(0), sample["target_xyz"], self.atlas_valid,
-            vertices, sample["target_vertices"],
-        )
-
-        rendered, mesh_visible = self.renderer(
-            vertices, diffuse.squeeze(0), sample["flame_to_world_mm"],
-            sample["crop_intrinsics"], sample["world_to_camera_mm"],
-        )
-        photo_loss = self.photoLoss(rendered, mesh_visible, sample)
+        geometry_loss = self.geometry_loss(xyz.squeeze(0), vertices, sample)
+        photo_loss = self.photo_loss(vertices, diffuse.squeeze(0), sample)
         return geometry_loss, photo_loss

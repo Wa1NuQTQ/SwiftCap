@@ -13,22 +13,28 @@ from .trainer import Trainer
 @dataclass
 class TrainConfig:
     data_dir: Path = Path("data/train")
-    checkpoint: Path = Path("checkpoints/resenc-16views/latest.pt")
+    checkpoint: Path = Path("checkpoints/masked-average/latest.pt")
+    save_interval: int = 500
     log: Path = Path("logs")
 
     amp: bool = True
+    min_views: int = 4
 
     epochs: int = 20
-    learning_rate: float = 1e-4
+    warmup_epochs: int = 1
+    learning_rate: float = 1e-5
+    min_learning_rate: float = 1e-6
 
     loss_weights: dict[str, float] = field(
         default_factory=lambda: {
             # 几何
-            "xyz": 5.0,
-            "vertex": 1.0,
+            "xyz": 300.0,
+            "vertex": 60.0,
+            "laplacian": 0.1,
             # 渲染
             "photo_l1": 1.0,
             "lpips": 0.3,
+            "photo_vertex_gradient": 0.01,
         }
     )
 

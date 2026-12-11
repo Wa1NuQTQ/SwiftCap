@@ -1,3 +1,5 @@
+import math
+import random
 from datetime import datetime
 
 import torch
@@ -32,13 +34,13 @@ class Trainer:
     def train(self, resume):
         train_data = Dataset(self.config.data_dir)
         train_sampler = DistributedSampler(train_data, shuffle=True)
-        train_loader = DataLoader(train_data, sampler=train_sampler, batch_size=None)
+        self.steps_per_epoch = len(train_sampler)
 
-        checkpoint = self.config.checkpoint
+        self.checkpoint = resume or self.config.checkpoint
         start_epoch = 1
+        completed_steps = 0
         if resume is not None:
-            checkpoint = resume
-            start_epoch = self.resume(checkpoint)
+            start_epoch, completed_steps = self.resume(resume)
 
         if self.rank == 0:
             run = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -46,53 +48,95 @@ class Trainer:
 
         for epoch in range(start_epoch, self.config.epochs + 1):
             train_sampler.set_epoch(epoch)
-            self.train_epoch(train_loader, epoch)
-            if self.rank == 0:
-                self.writer.flush()
-                self.save(checkpoint, epoch)
+            indices = list(train_sampler)[completed_steps:]
+            train_loader = DataLoader(train_data, sampler=indices, batch_size=None)
+            self.train_epoch(train_loader, epoch, completed_steps)
+            completed_steps = 0
+
         if self.rank == 0:
             self.writer.close()
 
-    def train_epoch(self, loader, epoch):
+    def train_epoch(self, loader, epoch, completed_steps):
         self.model.train()
-        for step, sample in enumerate(loader, 1):
-            losses = self.train_step(sample)
-            loss_sums = torch.stack([value.detach() for value in losses.values()])
-            dist.reduce(loss_sums, dst=0)
-            if self.rank == 0:
-                global_step = (epoch - 1) * len(loader) + step
-                mean_losses = (loss_sums / self.world_size).tolist()
-                for name, value in zip(losses, mean_losses):
-                    self.writer.add_scalar(f"train/{name}", value, global_step)
+        views_by_step = self.sample_views(epoch)
+        for step, frame in enumerate(loader, start=completed_steps + 1):
+            global_step = (epoch - 1) * self.steps_per_epoch + step
+            lr = self.learning_rate(global_step)
+            self.optimizer.param_groups[0]["lr"] = lr
 
-    def train_step(self, sample):
-        self.optimizer.zero_grad(set_to_none=True)
-        sample = {name: tensor.to(self.device) for name, tensor in sample.items()}
+            views = views_by_step[step - 1]
+            sample = self.prepare_sample(frame, views)
+            losses = self.train_step(sample)
+            self.log_step(global_step, lr, len(views), losses)
+
+            save_step = global_step % self.config.save_interval == 0
+            if self.rank == 0 and (save_step or step == self.steps_per_epoch):
+                self.writer.flush()
+                self.save(epoch, global_step)
+
+    def sample_views(self, epoch):
+        count_rng = random.Random(epoch)
+        view_rng = random.Random(f"{epoch}:{self.rank}")
+        cameras = range(Dataset.VIEW_COUNT)
+        views = []
+        for _ in range(self.steps_per_epoch):
+            count = count_rng.randint(self.config.min_views, Dataset.VIEW_COUNT)
+            views.append(sorted(view_rng.sample(cameras, count)))
+        return views
+
+    def prepare_sample(self, frame, views):
+        sample = {}
+        for name in Dataset.INPUT_NAMES + Dataset.CAMERA_NAMES:
+            sample[name] = frame[name][views].to(self.device)
+        for name in Dataset.TARGET_NAMES:
+            sample[name] = frame[name].to(self.device)
+
         sample["input_rgb"] = convert_image_dtype(sample["input_rgb"], torch.float32)
         sample["input_parse"] = sample["input_parse"].float() / 9
         sample["input_uv"] = sample["input_uv"].float()
-        with torch.autocast(
-            self.device.type, dtype=torch.bfloat16, enabled=self.config.amp
-        ):
-            prediction = self.model(
-                input_rgb=sample["input_rgb"],
-                input_xyz=sample["input_xyz"],
-                input_cameraRay=sample["input_cameraRay"],
-                input_parse=sample["input_parse"],
-                input_mask=sample["input_mask"],
-                input_uv=sample["input_uv"]
-            )
+        return sample
+
+    def train_step(self, sample):
+        self.optimizer.zero_grad(set_to_none=True)
+        inputs = {name: sample[name] for name in Dataset.INPUT_NAMES}
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.config.amp):
+            prediction = self.model(**inputs)
+
         geometry_loss, photo_loss = self.losses(prediction, sample)
         total_loss = geometry_loss + photo_loss
         total_loss.backward()
         self.optimizer.step()
         return {"total": total_loss, "geometry": geometry_loss, "photo": photo_loss}
 
-    def save(self, path, epoch):
+    def log_step(self, step, lr, view_count, losses):
+        loss_sums = torch.stack([value.detach() for value in losses.values()])
+        dist.reduce(loss_sums, dst=0)
+        if self.rank == 0:
+            self.writer.add_scalar("train/lr", lr, step)
+            self.writer.add_scalar("train/views", view_count, step)
+            mean_losses = (loss_sums / self.world_size).tolist()
+            for name, value in zip(losses, mean_losses):
+                self.writer.add_scalar(f"train/{name}", value, step)
+
+    def learning_rate(self, global_step):
+        warmup_steps = self.config.warmup_epochs * self.steps_per_epoch
+        total_steps = self.config.epochs * self.steps_per_epoch
+        if global_step <= warmup_steps:
+            factor = global_step / warmup_steps
+        else:
+            progress = (global_step - warmup_steps) / (total_steps - warmup_steps)
+            factor = 0.5 * (1 + math.cos(math.pi * progress))
+
+        minimum = self.config.min_learning_rate
+        return minimum + (self.config.learning_rate - minimum) * factor
+
+    def save(self, epoch, step):
+        path = self.checkpoint
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + ".tmp")
         checkpoint = {
             "epoch": epoch,
+            "step": step,
             "loss_weights": self.config.loss_weights,
             "model": self.model.module.state_dict(),
             "optimizer": self.optimizer.state_dict(),
@@ -104,4 +148,5 @@ class Trainer:
         checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         self.model.module.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
-        return checkpoint["epoch"] + 1
+        completed_epochs, completed_steps = divmod(checkpoint["step"], self.steps_per_epoch)
+        return completed_epochs + 1, completed_steps

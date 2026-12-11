@@ -8,6 +8,7 @@ from .. import ASSETS
 
 class DiffuseRenderer:
     PHOTO_SIZE = 512
+    SUBPIXEL = 1 / 16
 
     def __init__(self, device, atlas_valid):
         self.context = dr.RasterizeCudaContext(device=device)
@@ -25,16 +26,42 @@ class DiffuseRenderer:
         clip_z = ((far + near) * depth - 2 * far * near) / (far - near)
         return torch.cat((clip_xy, clip_z, depth), dim=-1).contiguous()
 
-    def __call__(self, vertices, diffuse, flame_to_world_mm, intrinsics, extrinsics):
+    def rasterize(self, vertices, flame_to_world_mm, intrinsics, extrinsics):
         vertices_world = F.linear(vertices, flame_to_world_mm[:, :3], flame_to_world_mm[:, 3])
         clip = self.project(vertices_world, intrinsics, extrinsics)
         resolution = (self.PHOTO_SIZE, self.PHOTO_SIZE)
         raster, _ = dr.rasterize(self.context, clip, self.faces, resolution)
+        return clip, raster
+
+    @torch.no_grad()
+    def visibility(self, vertices, flame_to_world_mm, intrinsics, extrinsics):
+        _, raster = self.rasterize(vertices, flame_to_world_mm, intrinsics, extrinsics)
+        return (raster[..., 3] > 0)[:, None]
+
+    @torch.no_grad()
+    def unstable_pixels(self, clip, raster):
+        xy = clip[..., :2] / clip[..., 3:] * (self.PHOTO_SIZE / 2)
+        triangles = xy[:, self.faces]
+        edges = triangles - triangles.roll(1, dims=2)
+        a, b, _ = edges.unbind(dim=2)
+        twice_area = (a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]).abs()
+        longest = edges.norm(dim=-1).amax(dim=2)
+        unstable = twice_area < self.SUBPIXEL * longest
+        unstable = F.pad(unstable, (1, 0))  # 三角形编号从 1 开始，0 为背景。
+        views = torch.arange(clip.size(0), device=clip.device)[:, None, None]
+        return unstable[views, raster[..., 3].long()]
+
+    def __call__(self, vertices, diffuse, flame_to_world_mm, intrinsics, extrinsics):
+        clip, raster = self.rasterize(vertices, flame_to_world_mm, intrinsics, extrinsics)
         uv, _ = dr.interpolate(self.uv[None], raster, self.faces)
+        if uv.requires_grad:
+            unstable = self.unstable_pixels(clip, raster)
+            uv = torch.where(unstable[..., None], uv.detach(), uv)
 
         texture = torch.cat((diffuse, self.uv_valid)).permute(1, 2, 0).contiguous()
         rgba = dr.texture(texture[None], uv, filter_mode="linear", boundary_mode="clamp")
-        rgb, weight = rgba.movedim(-1, 1).split((3, 1), dim=1)
-        visible = (raster[..., 3] > 0)[:, None] & (weight > 0)
+        rgb, weight = rgba.split((3, 1), dim=-1)
         rgb = rgb / weight.clamp_min(1e-6)
-        return rgb, visible
+        rgb = rgb.masked_fill((raster[..., 3:] == 0) | (weight == 0), 0)
+        rgb = dr.antialias(rgb.contiguous(), raster, clip, self.faces)
+        return rgb.movedim(-1, 1)

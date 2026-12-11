@@ -29,14 +29,13 @@ python -m pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffr
 | FLAME 几何真值（米） | `target_xyz.npy`、`target_vertices.npy` |
 | 投影参数 | `flame_to_world_mm.npy`、`cameras.json`（含 `crop_intrinsics` 和 `world_to_camera_mm`） |
 
-默认使用四卡 DDP，每张卡每步处理一帧。学习率、训练轮数和损失权重在 [TrainConfig](src/training/train.py) 中设置。
 
 ```bash
 # 从头训练
 torchrun --standalone --nproc-per-node=4 -m src.training.train
 
-# 从上一个完整轮次恢复
-torchrun --standalone --nproc-per-node=4 -m src.training.train --resume checkpoints/resenc-16views/latest.pt
+torchrun --standalone --nproc-per-node=4 -m src.training.train --resume checkpoints/masked-average/latest.pt
 ```
 
-每轮结束后更新 `checkpoints/resenc-16views/latest.pt`。使用 `tensorboard --logdir logs` 查看训练曲线。
+
+使用 `tensorboard --logdir logs` 查看损失、学习率（`train/lr`）和视角数（`train/views`）。

@@ -143,7 +143,6 @@ class VGGT(PretrainedPrior):
         xyz_sum = xyz.masked_fill(~valid[..., None], 0).sum(dim=0)
         observed = view_count > 0
         mean_xyz = xyz_sum[observed] / view_count[observed, None]
-        # 全部视角共享一个相似变换，射线方向只使用其中的旋转。
         scale, rotation, translation = self.fit_anchor_similarity(mean_xyz, self.flame_anchors[observed])
 
         flame_points = scale * torch.einsum("vchw,cd->vdhw", points, rotation)
@@ -165,12 +164,16 @@ class RealDenseFace(PretrainedPrior):
 
     def __init__(self, device, dtype):
         super().__init__(device, dtype)
-        self.uv_valid = torch.from_numpy(np.load(ASSETS / "uv_valid_512.npy")).to(self.device)
+        uv_valid = torch.from_numpy(np.load(ASSETS / "uv_valid_512.npy"))
+        labels = torch.from_numpy(np.load(ASSETS / "template_parse.npy"))[None, None]
+        parts = self.part_masks(labels, labels != 0)
+        uv_parts = F.max_pool2d(parts, 2)[0].bool() & uv_valid
+        self.uv_parts = uv_parts.to(self.device)
+
         self.context = dr.RasterizeCudaContext(device=self.device)
-        self.faces = torch.from_numpy(np.load(ASSETS / "template_faces.npy")).to(self.device)
-        vertex_uv = torch.from_numpy(np.load(ASSETS / "template_vertex_uv.npy")).to(self.device)
-        # 模板 V 轴沿图像行向下，RDF 的原生 UV 图向上。
-        vertex_uv[:, 1] = 1 - vertex_uv[:, 1]
+        with np.load(self.ROOT / "weights/flame/flame_assets.npz") as flame:
+            self.faces = torch.from_numpy(flame["faces"]).to(self.device)
+            vertex_uv = torch.from_numpy(flame["vertex_uvs"]).to(self.device)
         self.vertex_uv = (2 * vertex_uv - 1)[None, :, None]
         with self.import_from([self.ROOT / "models"]):
             from realdenseface import RealDenseFace as RealDenseFaceModel
@@ -184,9 +187,15 @@ class RealDenseFace(PretrainedPrior):
         )
         self.model.build_inference_cache()
 
+    @staticmethod
+    def part_masks(labels, mask):
+        right_eye = labels == 4
+        left_eye = labels == 5
+        skin = ~(right_eye | left_eye)
+        parts = torch.cat((skin, right_eye, left_eye), dim=1)
+        return (parts & mask).float()
+
     def visible_uv(self, coords, depth):
-        """沿用 RDF 的深度测试，把可见性判断从顶点扩展到每个 UV 像素。"""
-        # 在 RDF 原生 UV 图上采样顶点的照片 XY 和深度。
         vertex_grid = self.vertex_uv.expand(len(coords), -1, -1, -1)
         xy_depth = torch.cat((coords, depth), dim=1)
         projected = F.grid_sample(xy_depth, vertex_grid, align_corners=False)
@@ -201,7 +210,6 @@ class RealDenseFace(PretrainedPrior):
         covered = raster[..., 3] > 0
         z_buffer = ((raster[..., 2] + 1) * covered)[:, None]
 
-        # 与 RDF 一致，仅向轮廓外的空像素扩展一格深度。
         edge_depth = F.max_pool2d(z_buffer, kernel_size=3, stride=1, padding=1)
         z_buffer = torch.where(covered[:, None], z_buffer, edge_depth)
         photo_grid = coords.movedim(1, -1)
@@ -211,20 +219,21 @@ class RealDenseFace(PretrainedPrior):
         return (front_depth > 0) & (depth_error <= self.VISIBILITY_DEPTH_TOLERANCE)
 
     @torch.no_grad()
-    def __call__(self, normalized_images, input_mask):
+    def __call__(self, normalized_images, input_parse, input_mask):
         with self.autocast():
             rdf_xy, _, depth, _ = self.model(normalized_images)
         rdf_xy = rdf_xy.float() / self.scale_coord
         depth = depth.float() / self.scale_depth
-        # RDF 为每个 UV texel 预测照片中的 (x, y)；翻转 UV 行序以匹配导出的 FLAME 图集。
         visible = self.visible_uv(rdf_xy, depth).flip(dims=(-2,))
         coords = (rdf_xy * 0.5 + 0.5).flip(dims=(-2,))
         photo_xy = coords.movedim(1, -1)
         photo_grid = 2 * photo_xy - 1 + 1 / self.PHOTO_SIZE
         last_pixel = (self.PHOTO_SIZE - 1) / self.PHOTO_SIZE
         inside = ((photo_xy >= 0) & (photo_xy <= last_pixel)).all(dim=-1)
-        foreground = F.grid_sample(input_mask.float(), photo_grid, mode="nearest", align_corners=False)
-        valid = self.uv_valid & visible & inside & foreground[:, 0].bool()
+        parts = self.part_masks(input_parse, input_mask)
+        support = F.grid_sample(parts, photo_grid, align_corners=False)
+        same_part = (support * self.uv_parts).sum(dim=1) >= 0.99
+        valid = visible & inside & same_part
         return coords.masked_fill(~valid[:, None], 0)
 
 
@@ -284,7 +293,7 @@ class PretrainedPriors:
         input_mask = torch.as_tensor(input_mask, device=self.device)
         # 只有 RDF 需要 ImageNet 标准化，另外两个模型接收 [0, 1] RGB。
         normalized = normalize(images, mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-        uv_to_photo = self.realdenseface(normalized, input_mask)
+        uv_to_photo = self.realdenseface(normalized, input_parse, input_mask)
         points, rays = self.vggt(images, input_mask, uv_to_photo)
         diffuse_images = self.opendelight(images, input_mask)
 
